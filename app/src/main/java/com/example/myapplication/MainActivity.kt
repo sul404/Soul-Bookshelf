@@ -131,9 +131,18 @@ class MainActivity : ComponentActivity() {
     var pickedIds by remember { mutableStateOf(emptySet<String>()) }
     var selection by remember { mutableStateOf<List<Shelf>?>(null) }
     var restoring by remember { mutableStateOf(false) }
+    var encrypted by remember { mutableStateOf(false) }
+    var lockedArchive by remember { mutableStateOf<Uri?>(null) }
     var password by remember { mutableStateOf("") }
     var choosing by remember { mutableStateOf(false) }
-    fun clearBackup() { selection = null; restoring = false; password = ""; choosing = false }
+    fun clearBackup() {
+        selection = null
+        restoring = false
+        lockedArchive = null
+        encrypted = false
+        password = ""
+        choosing = false
+    }
     var archiveProgress by remember { mutableStateOf<BackupProgress?>(null) }
     var archiveNotice by remember { mutableStateOf<ArchiveNotice?>(null) }
     var archiveJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -141,7 +150,7 @@ class MainActivity : ComponentActivity() {
 
     fun archiveResult(uri: Uri?) {
         if (uri == null) { clearBackup(); return }
-        if (password.isEmpty() || (!restoring && selection == null)) {
+        if (!restoring && (selection == null || (encrypted && password.length < 8))) {
             clearBackup()
             archiveNotice = ArchiveNotice("Selection expired", "Reopen Backup and choose your books again.")
             return
@@ -149,7 +158,7 @@ class MainActivity : ComponentActivity() {
         busy = true
         val snapshot = shelves
         val selected = selection
-        val pass = password
+        val pass = password.takeIf { encrypted || lockedArchive != null }
         val direct = saveAs
         val order = settings.order
         clearBackup()
@@ -167,7 +176,7 @@ class MainActivity : ComponentActivity() {
                         input.use { archive.restore(snapshot,it,pass) } to null
                     } else {
                         val saved = if (direct) archive.writeDocument(uri,selected,order,pass,
-                            uri.lastPathSegment?.substringBeforeLast('/',"Selected location") ?: "Selected location", "Bookshelf.soulbooks")
+                            uri.lastPathSegment?.substringBeforeLast('/',"Selected location") ?: "Selected location", if (pass == null) "Bookshelf.zip" else "Bookshelf.soulbooks")
                         else archive.writeToFolder(uri,selected,order,pass)
                         null to saved
                     }
@@ -184,9 +193,12 @@ class MainActivity : ComponentActivity() {
                     pickedIds = emptySet()
                     archiveNotice = ArchiveNotice(
                         if (report.skipped.isEmpty()) "Backup complete" else "Partial backup",
-                        "${report.saved} books saved and verified.\n\n${report.location}\n${report.name}",
+                        "${report.saved} books ${if (pass == null) "saved to ZIP" else "saved and verified"}.\n\n${report.location}\n${report.name}",
                         report.skipped)
                 }
+            } catch (_: PasswordRequired) {
+                lockedArchive = uri
+                restoring = true
             } catch (e: kotlinx.coroutines.CancellationException) {
                 archiveNotice = ArchiveNotice("Operation interrupted",
                     "Completion was not confirmed. Keep the app open until the result appears.")
@@ -200,6 +212,7 @@ class MainActivity : ComponentActivity() {
     }
     val archiveOut = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), ::archiveResult)
     val archiveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream"), ::archiveResult)
+    val zipFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip"), ::archiveResult)
     val archiveIn = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), ::archiveResult)
     val folders = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) preview(emptyList(), uri) }
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { preview(it, null) }
@@ -313,27 +326,34 @@ class MainActivity : ComponentActivity() {
         else if (busy) androidx.compose.ui.window.Dialog(onDismissRequest = {}) {
             Surface(shape=MaterialTheme.shapes.medium) { Column(Modifier.padding(24.dp)) { Text("Working… Keep the app open"); LinearProgressIndicator() } }
         }
-        if (!choosing && (restoring || selection != null)) AlertDialog(onDismissRequest = { clearBackup() },
-            title = { Text(if (restoring) "Restore backup" else "Back up ${selection?.sumOf { it.books.size }} books") },
-            text = { Column {
-                Text(if (restoring) "Choose a .soulbooks archive. Existing books and progress will be kept." else "Keep this password to restore your books. Saving starts when you confirm the destination folder.")
-                OutlinedTextField(password,{ password = it },singleLine=true,label={ Text("Password · 8+ characters") },
-                    visualTransformation=androidx.compose.ui.text.input.PasswordVisualTransformation())
-                if (!restoring) TextButton(enabled = password.length >= 8, onClick = {
-                    saveAs = true
+        if (!choosing && (lockedArchive != null || selection != null)) {
+            BackupOptions(
+                count = selection?.sumOf { it.books.size } ?: 0,
+                restoring = lockedArchive != null, encrypted = encrypted, password = password,
+                setEncrypted = { encrypted = it; password = "" }, setPassword = { password = it },
+                cancel = ::clearBackup, restore = { archiveResult(lockedArchive) },
+                save = { direct ->
                     choosing = true
-                    archiveFile.launch("Bookshelf-${System.currentTimeMillis()}.soulbooks")
-                }) { Text("Save as…") }
-            } }, confirmButton = { TextButton(enabled=password.length>=8,onClick={
-                saveAs = false; choosing = true
-                if (restoring) archiveIn.launch(arrayOf("*/*")) else archiveOut.launch(null)
-            }) { Text(if (restoring) "Choose archive" else "Choose folder") } },
-            dismissButton = { TextButton(onClick={ clearBackup() }) { Text("Cancel") } })
+                    saveAs = direct
+                    val name = "Bookshelf-${System.currentTimeMillis()}"
+                    when {
+                        !direct -> archiveOut.launch(null)
+                        encrypted -> archiveFile.launch("$name.soulbooks")
+                        else -> zipFile.launch("$name.zip")
+                    }
+                }
+            )
+        }
         if (backupMenu) AlertDialog(onDismissRequest = { backupMenu = false }, title = { Text("Backup & restore") },
             text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { backupMenu = false; pickedIds = emptySet(); pickingBooks = true },
                     modifier = Modifier.fillMaxWidth().testTag("start-backup"), enabled = shelves.isNotEmpty()) { IconLabel(SoulSymbol.SAVE, "Backup") }
-                OutlinedButton(onClick = { backupMenu = false; restoring = true }, modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(onClick = {
+                    backupMenu = false
+                    restoring = true
+                    choosing = true
+                    archiveIn.launch(arrayOf("*/*"))
+                }, modifier = Modifier.fillMaxWidth()) {
                     IconLabel(SoulSymbol.REFRESH, "Restore")
                 }
             } }, confirmButton = {}, dismissButton = { TextButton({ backupMenu = false }) { Text("Cancel") } })

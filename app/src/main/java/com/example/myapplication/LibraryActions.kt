@@ -118,6 +118,42 @@ internal val Shelf.kindLabel: String get() = when {
         dismissButton = { TextButton(cancel) { Text("Cancel") } })
 }
 
+@Composable internal fun BackupOptions(
+    count: Int, restoring: Boolean, encrypted: Boolean, password: String,
+    setEncrypted: (Boolean) -> Unit, setPassword: (String) -> Unit,
+    cancel: () -> Unit, restore: () -> Unit, save: (Boolean) -> Unit
+) {
+    val valid = if (restoring || encrypted) password.length >= 8 else true
+    AlertDialog(onDismissRequest = cancel, title = {
+        Text(if (restoring) "Unlock backup" else "Back up $count " + if (count == 1) "book" else "books")
+    }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (!restoring) {
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    listOf("Fast ZIP", "Encrypted").forEachIndexed { i, label ->
+                        SegmentedButton(selected = encrypted == (i == 1),
+                            shape = SegmentedButtonDefaults.itemShape(i,2),
+                            onClick = { if (encrypted != (i == 1)) setEncrypted(i == 1) }) { Text(label, fontSize = 13.sp) }
+                    }
+                }
+                Text(if (encrypted) "Password-protected .soulbooks file with full verification. Keep your password for restore."
+                    else "Books and library.json in one ZIP. Anyone with this file can read your books, notes and progress.",
+                    style = MaterialTheme.typography.bodyMedium)
+            }
+            if (restoring || encrypted) {
+                OutlinedTextField(password, setPassword, singleLine = true,
+                    label = { Text(if (restoring) "Password" else "Password (8+ characters)") },
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+            }
+            if (!restoring) TextButton(enabled = valid, onClick = { save(true) }) { Text("Save as…") }
+        }
+    }, confirmButton = {
+        TextButton(enabled = valid, onClick = { if (restoring) restore() else save(false) }) {
+            Text(if (restoring) "Restore" else "Choose folder")
+        }
+    }, dismissButton = { TextButton(cancel) { Text("Cancel") } })
+}
+
 internal data class ArchiveNotice(val title: String, val message: String, val skipped: List<String> = emptyList())
 
 internal fun archiveFailure(error: Exception, restore: Boolean, state: BackupProgress?): ArchiveNotice {
@@ -128,7 +164,7 @@ internal fun archiveFailure(error: Exception, restore: Boolean, state: BackupPro
         } -> "Storage is full. Free space or choose a different location."
         state?.stage == "Verifying backup" && error !is java.io.EOFException ->
             "The file was written but could not be verified. Check the destination or use Save as in a local folder."
-        restore -> "Check the archive, password and free space on this device."
+        restore -> "Choose a Soul Bookshelf ZIP or .soulbooks backup. Check the password for encrypted files and available storage."
         error is java.io.EOFException -> "The saved archive was incomplete. Retry in another folder."
         error is SecurityException -> "Access denied. Re-select the folder or try Save as."
         else -> "Check free space and folder access. Try Save as and choose a local folder."
@@ -153,7 +189,7 @@ internal fun archiveFailure(error: Exception, restore: Boolean, state: BackupPro
                 if (progress.fraction == null) LinearProgressIndicator(Modifier.fillMaxWidth())
                 else LinearProgressIndicator({ progress.fraction },Modifier.fillMaxWidth())
                 if (progress.detail.isNotEmpty()) Text(progress.detail, fontSize = 13.sp)
-                Text("Keep the app open until verification finishes.", color = SoulMuted, fontSize = 12.sp)
+                Text("Keep the app open until the result appears.", color = SoulMuted, fontSize = 12.sp)
                 TextButton(cancel,Modifier.align(Alignment.End)) { Text("Cancel") }
             }
         }

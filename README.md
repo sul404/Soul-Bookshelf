@@ -1,8 +1,15 @@
-# Soul Bookshelf 1.15 - Android
+# Soul Bookshelf 1.16 - Android
 
-[Download the Android APK](https://github.com/sul404/Soul-Bookshelf/releases/download/v1.15/Soul-Bookshelf-1.15.apk) · [Latest release](https://github.com/sul404/Soul-Bookshelf/releases/latest)
+[Download the Android APK](https://github.com/sul404/Soul-Bookshelf/releases/download/v1.16/Soul-Bookshelf-1.16.apk) · [Latest release](https://github.com/sul404/Soul-Bookshelf/releases/latest)
 
 Compact native Kotlin/Compose PDF reader for Android 7+ (API 24). Application ID: com.soul.pdf.
+
+## Version 1.16
+
+- Select Backup, choose your books and continue. Fast ZIP is selected by default. It writes books and library.json in one pass. Anyone with the ZIP can read the content and reading history.
+- For speed, binary books and images skip recompression. Text and JSON use light compression. The ZIP may be larger. The app checks the output size when available and checks SHA-256 hashes when extracting files.
+- Choose Encrypted for a password-protected .soulbooks backup with full readback verification.
+- Restore recognizes both formats automatically and requests a password for encrypted archives. Use Soul Bookshelf 1.16 or later to restore Fast ZIP. Leave space for a temporary archive and the restored books.
 
 ## Version 1.15
 
@@ -89,7 +96,7 @@ Official release builds use R8 and resource shrinking. The signed output is `app
 
 ### Publishing updates
 
-Keep the application ID `com.soul.pdf` and use the same signing certificate. Increase the version code above the highest published value (16 for v1.15). Set a new version name and publish a new tag. Verify the built APK using `apksigner verify --verbose --print-certs` before uploading it to GitHub Releases. The expected certificate SHA-256 is `4965766e63876e92618faa820026b615037b7e37d878b010b6777a24f8cac19a`. Never commit signing keys or passwords.
+Keep the application ID `com.soul.pdf` and use the same signing certificate. Increase the version code above the highest published value (17 for v1.16). Set a new version name and publish a new tag. Verify the built APK using `apksigner verify --verbose --print-certs` before uploading it to GitHub Releases. The expected certificate SHA-256 is `4965766e63876e92618faa820026b615037b7e37d878b010b6777a24f8cac19a`. Never commit signing keys or passwords.
 
 ## Storage
 

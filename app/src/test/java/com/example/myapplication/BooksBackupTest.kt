@@ -117,6 +117,74 @@ class BooksBackupTest {
         assertFalse(destination.exists())
     }
 
+    @Test fun fastZipKeepsShelfOrderAndProgressWithoutLeakingLocalPaths() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        fun book(name: String) = Book(File(ctx.cacheDir,name).apply { writeText(name) }.toURI().toASCIIString(),
+            name, pages=8, page=3, seen=setOf(1,2,3), bookmarks=setOf(2,5), offset=0.25f)
+        val first = book("zzz 6.pdf")
+        val second = book("aaa 7.pdf")
+        val group = Shelf(name="Series", books=listOf(second,first), lastBook=second.uri, lastRead=400)
+        val single = Shelf(name="Single", books=listOf(first))
+        val id = UUID.randomUUID().toString()
+        val doc = NoteDocument("<div>Notes</div>","Notes")
+        PersonalBookStore(ctx).save(id,doc)
+        val note = Shelf(name="Notes", books=listOf(Book("soul-note://$id","Notes",noteId=id)))
+        val archive = BooksBackup(ctx)
+        val file = File(ctx.cacheDir,"books.zip")
+        file.outputStream().use { archive.write(listOf(group,single,note),FileOrder.NUMBER,it,null) }
+        java.util.zip.ZipFile(file).use { zip ->
+            val json = zip.getInputStream(zip.getEntry("library.json")).bufferedReader().use { it.readText() }
+            assertFalse(json.contains("file:"))
+            assertEquals(3,org.json.JSONObject(json).getJSONArray("shelves").length())
+            assertEquals(4,zip.size())
+            assertEquals(first.name,zip.getInputStream(zip.getEntry("books/1.pdf")).bufferedReader().use { it.readText() })
+        }
+        File(ctx.filesDir,"personal-books/$id.json").delete()
+        fun restore(current: List<Shelf>) = file.inputStream().use { archive.restore(current,it,null) }
+        val (restored,order) = restore(emptyList())
+        assertEquals(FileOrder.NUMBER,order)
+        assertEquals(listOf("Series","Single","Notes"),restored.map { it.name })
+        val books = restored.first().books
+        assertEquals(listOf(first.name,second.name),books.map { it.name })
+        assertEquals(books[1].uri,restored.first().lastBook)
+        assertEquals(3,books[1].page)
+        assertEquals(0.25f,books[1].offset)
+        assertEquals(first.bookmarks,books[0].bookmarks)
+        assertEquals(first.seen,books[0].seen)
+        assertEquals(books[0].uri,restored[1].books.single().uri)
+        assertFalse(restored[1].grouped)
+        assertEquals(doc,PersonalBookStore(ctx).read(id))
+        assertEquals(restored,restore(restored).first)
+        val tampered = file.readBytes()
+        val start = tampered.toString(Charsets.ISO_8859_1).indexOf(first.name)
+        assertTrue(start > 0)
+        tampered[start] = 0
+        assertTrue(runCatching { archive.restore(emptyList(),tampered.inputStream(),null) }.isFailure)
+        val cut = file.readBytes().dropLast(32).toByteArray()
+        assertTrue(runCatching { archive.restore(emptyList(),cut.inputStream(),null) }.isFailure)
+    }
+
+    @Test fun fastFolderSkipsReadbackAndEncryptedRestoreRequestsPassword() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val destination = File(ctx.cacheDir,"archive.zip")
+        val provider = BackupTestProvider(destination)
+        provider.attachInfo(ctx, android.content.pm.ProviderInfo().apply { authority = "fast.test" })
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal("fast.test", provider)
+        val tree = android.provider.DocumentsContract.buildTreeDocumentUri("fast.test","root")
+        val source = File(ctx.cacheDir,"sample.pdf").apply { writeBytes(kotlin.random.Random(4).nextBytes(700000)) }
+        val library = listOf(Shelf(name="Sample",books=listOf(Book(source.toURI().toASCIIString(),source.name))))
+        val backup = BooksBackup(ctx)
+        assertEquals(1,backup.writeToFolder(tree,library,FileOrder.NUMBER,null).saved)
+        assertEquals(0,provider.reads)
+        val result = destination.inputStream().use { backup.restore(emptyList(),it,null) }.first.single()
+        assertArrayEquals(source.readBytes(),File(java.net.URI(result.books.single().uri)).readBytes())
+        check(destination.delete())
+        backup.writeToFolder(tree,library,FileOrder.NAME,"password")
+        assertEquals(1,provider.reads)
+        val failed = runCatching { destination.inputStream().use { backup.restore(emptyList(),it,null) } }
+        assertTrue(failed.exceptionOrNull() is PasswordRequired)
+    }
+
     @Test fun acceptsLegacyHashNamedEntries() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val book = Book("content://old/book","Book.pdf",pages=7,page=3)
@@ -143,13 +211,15 @@ class BooksBackupTest {
 
 private class BackupTestProvider(val file: File) : android.content.ContentProvider() {
     var truncate = false
+    var reads = 0
     override fun onCreate() = true
+    @Suppress("DEPRECATION") // Exercise the API 28 DocumentsContract protocol.
     override fun call(method: String, arg: String?, extras: android.os.Bundle?): android.os.Bundle {
         val result = android.os.Bundle()
         when (method) {
             "android:createDocument" -> {
                 check(file.createNewFile())
-                result.putParcelable("uri",android.net.Uri.parse("content://books.test/tree/root/document/archive"))
+                result.putParcelable("uri",android.net.Uri.parse("content://${extras?.getParcelable<android.net.Uri>("uri")?.authority}/tree/root/document/archive"))
             }
             "android:deleteDocument" -> check(file.delete())
             else -> error(method)
@@ -157,12 +227,15 @@ private class BackupTestProvider(val file: File) : android.content.ContentProvid
         return result
     }
     override fun openFile(uri: android.net.Uri, mode: String): android.os.ParcelFileDescriptor {
+        if (mode == "r") reads++
         if (mode == "r" && truncate) RandomAccessFile(file,"rw").use { it.setLength(12) }
         return android.os.ParcelFileDescriptor.open(file,android.os.ParcelFileDescriptor.parseMode(mode))
     }
     override fun query(uri: android.net.Uri, projection: Array<out String>?, selection: String?,
                        selectionArgs: Array<out String>?, sortOrder: String?) =
-        android.database.MatrixCursor(arrayOf("_display_name")).apply {
+        if (projection?.firstOrNull() == "_size") android.database.MatrixCursor(arrayOf("_size")).apply {
+            addRow(arrayOf(file.length()))
+        } else android.database.MatrixCursor(arrayOf("_display_name")).apply {
             addRow(arrayOf(if (uri.lastPathSegment=="root") "Books" else file.name))
         }
     override fun insert(uri: android.net.Uri, values: android.content.ContentValues?) = error("insert")

@@ -77,6 +77,22 @@ internal object ArchiveCipher {
     }
 }
 
+internal class PasswordRequired : IOException("Encrypted backup")
+
+// Reduce calls into the deflater for large, already-compressed books.
+private class BookZip(output: OutputStream) : ZipOutputStream(output) {
+    init { buf = ByteArray(65536) }
+}
+
+private class CountingSink(private val output: OutputStream) : OutputStream() {
+    var bytes = 0L
+        private set
+    override fun write(b: Int) { output.write(b); bytes++ }
+    override fun write(b: ByteArray, off: Int, len: Int) { output.write(b,off,len); bytes += len }
+    override fun flush() = output.flush()
+    override fun close() = output.close()
+}
+
 internal data class BackupProgress(val stage: String, val fraction: Float? = null, val detail: String = "")
 internal data class BackupReport(val saved: Int, val skipped: List<String>, val name: String = "", val location: String = "")
 internal class NoBooksAvailable(val missing: List<String>) : IOException("No readable books")
@@ -119,22 +135,44 @@ internal class BooksBackup(private val ctx: Context, private val progress: (Back
         }
     }.getOrNull() ?: fallback
 
-    fun writeToFolder(tree: Uri, shelves: List<Shelf>, order: FileOrder, password: String): BackupReport {
+    fun writeToFolder(tree: Uri, shelves: List<Shelf>, order: FileOrder, password: String?): BackupReport {
         val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-        val name = "Bookshelf-${System.currentTimeMillis()}.soulbooks"
+        val ext = if (password == null) "zip" else "soulbooks"
+        val name = "Bookshelf-${System.currentTimeMillis()}.$ext"
+        val mime = if (password == null) "application/zip" else "application/octet-stream"
         active()
-        val uri = DocumentsContract.createDocument(resolver, parent, "application/octet-stream", name)
+        val uri = DocumentsContract.createDocument(resolver, parent, mime, name)
             ?: throw IOException("Cannot create archive")
         return writeDocument(uri, shelves, order, password, displayName(parent, tree.lastPathSegment.orEmpty()), name)
     }
 
     // Only pass a newly created document. Never remove an existing library file.
-    fun writeDocument(uri: Uri, shelves: List<Shelf>, order: FileOrder, password: String,
+    fun writeDocument(uri: Uri, shelves: List<Shelf>, order: FileOrder, password: String?,
                       location: String, name: String): BackupReport {
         var closed = false
         try {
-            val digest = MessageDigest.getInstance("SHA-256")
             val output = resolver.openOutputStream(uri, "w") ?: throw IOException("Cannot write archive")
+            if (password == null) {
+                val sink = CountingSink(output.buffered(131072))
+                val report = sink.use { write(shelves, order, it, null) }
+                closed = true
+                // A size query catches short local writes without re-reading gigabytes.
+                val length = runCatching {
+                    resolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use {
+                        if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
+                    }
+                }.getOrNull()
+                if (length != null && length >= 0 && length != sink.bytes) {
+                    val actual = runCatching { resolver.openFileDescriptor(uri,"r")?.use { it.statSize } }.getOrNull()
+                    if (actual != sink.bytes) {
+                        // Keep a file if a remote provider cannot confirm its final length.
+                        closed = actual == null || actual < 0
+                        throw EOFException("Saved data is incomplete")
+                    }
+                }
+                return report.copy(name = displayName(uri, name), location = location)
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
             val report = DigestOutputStream(output.buffered(65536), digest).use {
                 write(shelves, order, it, password)
             }
@@ -166,17 +204,19 @@ internal class BooksBackup(private val ctx: Context, private val progress: (Back
 
     private fun hex(digest: MessageDigest) = java.math.BigInteger(1,digest.digest()).toString(16).padStart(64,'0')
 
-    fun write(shelves: List<Shelf>, order: FileOrder, output: OutputStream, password: String): BackupReport {
+    fun write(shelves: List<Shelf>, order: FileOrder, output: OutputStream, password: String?): BackupReport {
         val skipped = mutableListOf<String>()
         var saved = 0
         val total = shelves.sumOf { it.books.size }
         var index = 0
-        progress(BackupProgress("Preparing encrypted backup"))
-        ArchiveCipher.write(output, password, active) { encrypted ->
-            ZipOutputStream(encrypted).use { zip ->
+        val fast = password == null
+        progress(BackupProgress(if (fast) "Preparing ZIP" else "Preparing encrypted backup"))
+        fun pack(destination: OutputStream) {
+            BookZip(destination).use { zip ->
                 val assets = JSONObject()
                 val entries = JSONObject()
                 val cached = mutableMapOf<String,String>()
+                val aliases = mutableMapOf<String,String>()
                 var serial = 0
                 var currentName = ""
                 var written = 0L
@@ -190,15 +230,18 @@ internal class BooksBackup(private val ctx: Context, private val progress: (Back
                     }
                 }
                 // Only source failures may be skipped. Destination failures must abort the archive.
-                fun add(key: String, level: Int = 1, open: () -> InputStream): String? {
+                fun add(key: String, ext: String, level: Int = 1, open: () -> InputStream): String? {
                     cached[key]?.let { return it }
                     val input = try { open() } catch (_: IOException) { return null } catch (_: SecurityException) { return null }
-                    val entry = "data-${serial++}"
+                    val entry = if (fast) "books/${++serial}.$ext" else "data-${serial++}"
                     val digest = MessageDigest.getInstance("SHA-256")
                     val size = length(input)
                     var count = 0L
                     input.use {
-                        zip.setLevel(level)
+                        zip.setLevel(if (!fast) level else when (ext) {
+                            "json", "txt", "html", "htm", "xhtml", "fb2", "bmp" -> Deflater.BEST_SPEED
+                            else -> Deflater.NO_COMPRESSION
+                        })
                         zip.putNextEntry(ZipEntry(entry))
                         try {
                             while (true) {
@@ -228,56 +271,84 @@ internal class BooksBackup(private val ctx: Context, private val progress: (Back
                         val info = JSONObject()
                         val id = b.noteId
                         if (id != null) {
-                            val document = add(b.uri,9) { note(id).inputStream() }
+                            val document = add(b.uri,"json",9) { note(id).inputStream() }
                             if (document == null) { skipped.add(b.name); return@book null }
                             info.put("note",document)
                             val pictures = JSONObject()
                             File(ctx.filesDir,"note-images/$id").listFiles()?.filter { it.extension=="jpg" }?.forEach { f ->
-                                val image = add(f.path) { f.inputStream() }
+                                val image = add(f.path,"jpg") { f.inputStream() }
                                 if (image == null) skipped.add("${b.name} (image)") else pictures.put(f.name,image)
                             }
                             info.put("pictures",pictures)
                         } else {
-                            val pdf = add(b.uri) { read(b.uri) }
+                            val pdf = add(b.uri,"pdf") { read(b.uri) }
                             if (pdf == null) { skipped.add(b.name); return@book null }
                             info.put("pdf",pdf)
                             if (b.sourceUri != b.uri && !b.sourceUri.startsWith("soul-images:")) {
-                                val original = add(b.sourceUri, 6) { read(b.sourceUri) }
+                                val ext = b.name.substringAfterLast('.', "").lowercase().takeIf {
+                                    BookFormat.fromName(b.name) != BookFormat.UNKNOWN
+                                } ?: "bin"
+                                val original = add(b.sourceUri, ext, 6) { read(b.sourceUri) }
                                 if (original != null) info.put("original",original)
                                 else skipped.add("${b.name} (original only, reading copy saved)")
                             }
                         }
-                        assets.put(b.uri,info)
+                        val key = if (fast) aliases.getOrPut(b.uri) { "book-${aliases.size + 1}" } else b.uri
+                        assets.put(key,info)
                         saved++
-                        b
+                        if (fast) b.copy(uri=key,sourceUri=key,images=emptyList()) else b
                     }
                     if (books.isEmpty()) null else shelf.copy(books=books,folder=null,
-                        lastBook=shelf.lastBook?.takeIf { u -> books.any { it.uri == u } })
+                        lastBook=shelf.lastBook?.let { if (fast) aliases[it] else it }?.takeIf { u -> books.any { it.uri == u } })
                 }
                 if (saved == 0) throw NoBooksAvailable(skipped)
                 progress(BackupProgress("Finishing backup", 1f))
-                zip.setLevel(9)
-                zip.putNextEntry(ZipEntry("library"))
-                zip.write(JSONObject().put("order",order.name).put("assets",assets).put("entries",entries)
-                    .put("shelves",store.encode(portable)).toString().toByteArray())
+                zip.setLevel(if (fast) Deflater.BEST_SPEED else 9)
+                zip.putNextEntry(ZipEntry(if (fast) "library.json" else "library"))
+                val manifest = JSONObject().put("order",order.name).put("assets",assets).put("entries",entries)
+                if (fast) manifest.put("format","SoulBookshelf/1").put("shelves",store.encodeArray(portable))
+                else manifest.put("shelves",store.encode(portable))
+                zip.write(manifest.toString().toByteArray())
                 zip.closeEntry()
             }
         }
+        if (password == null) pack(output) else ArchiveCipher.write(output, password, active, ::pack)
         return BackupReport(saved,skipped)
     }
-    fun restore(current: List<Shelf>, input: InputStream, password: String): Pair<List<Shelf>,FileOrder> {
+    fun restore(current: List<Shelf>, input: InputStream, password: String?): Pair<List<Shelf>,FileOrder> {
+        val source = input.buffered(65536)
+        source.mark(4)
+        val header = DataInputStream(source).readInt()
+        source.reset()
+        val fast = header == 0x504b0304
+        if (!fast) {
+            require(header == 0x000f536f) // Length and first two bytes of writeUTF("SoulBookshelf/1")
+            if (password == null) throw PasswordRequired()
+        }
         val file = temp()
         val created = mutableListOf<File>()
         try {
-            progress(BackupProgress("Decrypting archive"))
-            file.outputStream().buffered().use { ArchiveCipher.decrypt(input,it,password,active) }
+            progress(BackupProgress(if (fast) "Opening ZIP" else "Decrypting archive"))
+            file.outputStream().buffered(65536).use { output ->
+                if (fast) {
+                    while (true) {
+                        active()
+                        val n = source.read(buffer)
+                        if (n < 0) break
+                        output.write(buffer,0,n)
+                    }
+                } else ArchiveCipher.decrypt(source,output,requireNotNull(password),active)
+            }
             progress(BackupProgress("Checking existing books"))
             return ZipFile(file).use { zip ->
                 fun stream(name: String) = zip.getInputStream(requireNotNull(zip.getEntry(name)))
                 val bytes = ByteArrayOutputStream()
-                copy(stream("library"),bytes,32L*1024*1024)
+                copy(stream(if (fast) "library.json" else "library"),bytes,32L*1024*1024)
                 val data = JSONObject(bytes.toString("UTF-8"))
-                val incoming = store.decode(data.getString("shelves"))
+                val incoming = if (fast) {
+                    require(data.getString("format") == "SoulBookshelf/1")
+                    store.decodeArray(data.getJSONArray("shelves"))
+                } else store.decode(data.getString("shelves"))
                 val assets = data.getJSONObject("assets")
                 val entries = data.optJSONObject("entries")
                 val known = mutableMapOf<String,Book>()
@@ -292,11 +363,13 @@ internal class BooksBackup(private val ctx: Context, private val progress: (Back
                         }
                     } catch (_: IOException) { null } catch (_: SecurityException) { null }
                 }
+                val identified = mutableMapOf<String,String>()
                 val singles = mutableSetOf<String>()
                 val membership = mutableMapOf<String, MutableSet<String>>()
                 for (item in current) {
                     val hashes = membership.getOrPut(item.id) { mutableSetOf() }
-                    for (book in item.books) identify(book)?.let { hash ->
+                    for (book in item.books) (identified[book.uri] ?: identify(book))?.let { hash ->
+                        identified[book.uri] = hash
                         known[hash] = book
                         hashes.add(hash)
                         if (!item.grouped) singles.add(hash)
@@ -309,7 +382,17 @@ internal class BooksBackup(private val ctx: Context, private val progress: (Back
                     target.parentFile!!.mkdirs()
                     check(target.createNewFile()); created.add(target)
                     val entry = entries?.getString(hash) ?: hash
-                    target.outputStream().use { check(copy(stream(entry),it,zip.getEntry(entry).size) == hash) }
+                    val payload = requireNotNull(zip.getEntry(entry))
+                    if (fast) {
+                        require(entry.startsWith("books/") && payload.size > 0)
+                        // Binary entries are stored without compression. Limit expansion of text entries.
+                        val limit = when (entry.substringAfterLast('.')) {
+                            "json", "txt", "html", "htm", "xhtml", "fb2", "bmp" -> maxOf(file.length(), 512L*1024*1024)
+                            else -> file.length()
+                        }
+                        require(payload.size <= limit)
+                    }
+                    target.outputStream().use { check(copy(stream(entry),it,payload.size) == hash) }
                     return target.toURI().toASCIIString()
                 }
                 for ((i,s) in incoming.withIndex()) {

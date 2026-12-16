@@ -82,8 +82,8 @@ class LibraryStore(private val context: Context) {
             throw IllegalStateException("Unable to read the library. A recovery copy has been kept.", e)
         }
     }
-    fun decode(raw: String): List<Shelf> {
-            val array = JSONArray(raw)
+    fun decode(raw: String): List<Shelf> = decodeArray(JSONArray(raw))
+    internal fun decodeArray(array: JSONArray): List<Shelf> {
             return (0 until array.length()).map { i -> val s = array.getJSONObject(i); val books = s.getJSONArray("books")
                 Shelf(s.getString("id"), s.getString("name"), (0 until books.length()).map { j ->
                     val b = books.getJSONObject(j); val seen = b.optJSONArray("seen") ?: JSONArray(); val marks = b.optJSONArray("bookmarks") ?: JSONArray()
@@ -97,14 +97,15 @@ class LibraryStore(private val context: Context) {
             }
     }
     fun save(shelves: List<Shelf>) { prefs.edit().putString("shelves", encode(shelves)).apply() }
-    fun encode(shelves: List<Shelf>): String {
+    fun encode(shelves: List<Shelf>): String = encodeArray(shelves).toString()
+    internal fun encodeArray(shelves: List<Shelf>): JSONArray {
         val array = JSONArray()
         shelves.forEach { s -> val books = JSONArray(); s.books.forEach { b ->
             books.put(JSONObject().put("uri", b.uri).put("name", b.name).put("size", b.size).put("modified", b.modified)
                 .put("pages", b.pages).put("page", b.page).put("part", b.part).put("offset", b.offset.toDouble()).put("seen", JSONArray(b.seen.sorted())).put("endReached", b.endReached).put("bookmarks", JSONArray(b.bookmarks.sorted())).put("noteId", b.noteId ?: "").put("format", b.format.name).put("images", JSONArray(b.images)).put("sourceUri", b.sourceUri))
         }; array.put(JSONObject().put("id", s.id).put("name", s.name).put("books", books).put("folder", s.folder ?: "")
             .put("lastBook", s.lastBook ?: "").put("lastRead", s.lastRead).put("resumeHidden", s.resumeHidden).put("grouped", s.grouped)) }
-        return array.toString()
+        return array
     }
     @Synchronized fun update(change: (List<Shelf>) -> List<Shelf>): List<Shelf> = change(read()).also(::save)
     fun settings() = ReaderSettings(prefs.getBoolean("continuous", true), prefs.getBoolean("invert", false),
