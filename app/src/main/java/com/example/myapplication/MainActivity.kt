@@ -134,22 +134,42 @@ class MainActivity : ComponentActivity() {
     var password by remember { mutableStateOf("") }
     var choosing by remember { mutableStateOf(false) }
     fun clearBackup() { selection = null; restoring = false; password = ""; choosing = false }
+    var archiveProgress by remember { mutableStateOf<BackupProgress?>(null) }
+    var archiveNotice by remember { mutableStateOf<ArchiveNotice?>(null) }
+    var archiveJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var saveAs by remember { mutableStateOf(false) }
+
     fun archiveResult(uri: Uri?) {
-        if (uri == null || password.isEmpty()) { clearBackup(); return }
+        if (uri == null) { clearBackup(); return }
+        if (password.isEmpty() || (!restoring && selection == null)) {
+            clearBackup()
+            archiveNotice = ArchiveNotice("Selection expired", "Reopen Backup and choose your books again.")
+            return
+        }
         busy = true
         val snapshot = shelves
         val selected = selection
         val pass = password
+        val direct = saveAs
+        val order = settings.order
         clearBackup()
-        scope.launch {
+        archiveProgress = BackupProgress(if (selected == null) "Opening archive" else "Opening destination")
+        archiveJob = scope.launch {
             try {
-                val result = withContext(Dispatchers.IO) {
-                    val archive = BooksBackup(context.applicationContext) { ensureActive() }
+                val (result, report) = withContext(Dispatchers.IO) {
+                    val worker = coroutineContext
+                    val archive = BooksBackup(context.applicationContext, progress = {
+                        worker.ensureActive()
+                        archiveProgress = it
+                    }, active = { worker.ensureActive() })
                     if (selected == null) {
-                        context.contentResolver.openInputStream(uri)!!.use { archive.restore(snapshot,it,pass) }
+                        val input = context.contentResolver.openInputStream(uri) ?: throw java.io.FileNotFoundException()
+                        input.use { archive.restore(snapshot,it,pass) } to null
                     } else {
-                        archive.writeToFolder(uri, selected, settings.order, pass)
-                        null
+                        val saved = if (direct) archive.writeDocument(uri,selected,order,pass,
+                            uri.lastPathSegment?.substringBeforeLast('/',"Selected location") ?: "Selected location", "Bookshelf.soulbooks")
+                        else archive.writeToFolder(uri,selected,order,pass)
+                        null to saved
                     }
                 }
                 if (result != null) {
@@ -158,15 +178,28 @@ class MainActivity : ComponentActivity() {
                         store.save(result.first); shelves = result.first
                         if (snapshot.isEmpty()) updateSettings(settings.copy(order=result.second))
                     }
-                    message("$count books added. Existing books kept.")
-                } else { pickingBooks = false; pickedIds = emptySet(); message("Backup saved in the selected folder") }
+                    archiveNotice = ArchiveNotice("Restore complete", "$count books added. Existing books kept.")
+                } else if (report != null) {
+                    pickingBooks = false
+                    pickedIds = emptySet()
+                    archiveNotice = ArchiveNotice(
+                        if (report.skipped.isEmpty()) "Backup complete" else "Partial backup",
+                        "${report.saved} books saved and verified.\n\n${report.location}\n${report.name}",
+                        report.skipped)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                archiveNotice = ArchiveNotice("Operation interrupted",
+                    "Completion was not confirmed. Keep the app open until the result appears.")
+                throw e
             } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                message(if (selected == null) "Restore failed. Check password, archive and storage." else "Backup failed. Check files and storage.")
-            } finally { busy = false }
+                archiveNotice = archiveFailure(e, selected == null, archiveProgress)
+            } finally {
+                archiveProgress = null; busy = false; archiveJob = null
+            }
         }
     }
     val archiveOut = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), ::archiveResult)
+    val archiveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream"), ::archiveResult)
     val archiveIn = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), ::archiveResult)
     val folders = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) preview(emptyList(), uri) }
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { preview(it, null) }
@@ -274,7 +307,10 @@ class MainActivity : ComponentActivity() {
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
         }
-        if (busy) androidx.compose.ui.window.Dialog(onDismissRequest = {}) {
+        archiveNotice?.let { ArchiveResultDialog(it) { archiveNotice = null } }
+        val archiveState = archiveProgress
+        if (archiveState != null) ArchiveStatus(archiveState) { archiveJob?.cancel() }
+        else if (busy) androidx.compose.ui.window.Dialog(onDismissRequest = {}) {
             Surface(shape=MaterialTheme.shapes.medium) { Column(Modifier.padding(24.dp)) { Text("Working… Keep the app open"); LinearProgressIndicator() } }
         }
         if (!choosing && (restoring || selection != null)) AlertDialog(onDismissRequest = { clearBackup() },
@@ -283,8 +319,13 @@ class MainActivity : ComponentActivity() {
                 Text(if (restoring) "Choose a .soulbooks archive. Existing books and progress will be kept." else "Keep this password to restore your books. Saving starts when you confirm the destination folder.")
                 OutlinedTextField(password,{ password = it },singleLine=true,label={ Text("Password · 8+ characters") },
                     visualTransformation=androidx.compose.ui.text.input.PasswordVisualTransformation())
+                if (!restoring) TextButton(enabled = password.length >= 8, onClick = {
+                    saveAs = true
+                    choosing = true
+                    archiveFile.launch("Bookshelf-${System.currentTimeMillis()}.soulbooks")
+                }) { Text("Save as…") }
             } }, confirmButton = { TextButton(enabled=password.length>=8,onClick={
-                choosing = true
+                saveAs = false; choosing = true
                 if (restoring) archiveIn.launch(arrayOf("*/*")) else archiveOut.launch(null)
             }) { Text(if (restoring) "Choose archive" else "Choose folder") } },
             dismissButton = { TextButton(onClick={ clearBackup() }) { Text("Cancel") } })

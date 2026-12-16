@@ -117,3 +117,56 @@ internal val Shelf.kindLabel: String get() = when {
     }, confirmButton = { TextButton(confirm, enabled = plan.mode != ImportMode.SEPARATE || existing < count) { Text("Import") } },
         dismissButton = { TextButton(cancel) { Text("Cancel") } })
 }
+
+internal data class ArchiveNotice(val title: String, val message: String, val skipped: List<String> = emptyList())
+
+internal fun archiveFailure(error: Exception, restore: Boolean, state: BackupProgress?): ArchiveNotice {
+    val reason = when {
+        error is NoBooksAvailable -> "None of the selected books could be read. Check that the files still exist and select their source folders again."
+        generateSequence<Throwable>(error) { it.cause }.any {
+            it.message?.contains("ENOSPC") == true || it.message?.contains("no space",true) == true
+        } -> "Storage is full. Free space or choose a different location."
+        state?.stage == "Verifying backup" && error !is java.io.EOFException ->
+            "The file was written but could not be verified. Check the destination or use Save as in a local folder."
+        restore -> "Check the archive, password and free space on this device."
+        error is java.io.EOFException -> "The saved archive was incomplete. Retry in another folder."
+        error is SecurityException -> "Access denied. Re-select the folder or try Save as."
+        else -> "Check free space and folder access. Try Save as and choose a local folder."
+    }
+    val detail = listOfNotNull(state?.stage,state?.detail?.takeIf { it.isNotBlank() }, error.javaClass.simpleName).joinToString("\n")
+    return ArchiveNotice(if (restore) "Restore failed" else "Backup failed",
+        "$reason\n\n$detail", (error as? NoBooksAvailable)?.missing.orEmpty())
+}
+
+@Composable internal fun ArchiveStatus(progress: BackupProgress, cancel: () -> Unit) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = {}) {
+        val view = androidx.compose.ui.platform.LocalView.current
+        DisposableEffect(view) {
+            val previous = view.keepScreenOn
+            view.keepScreenOn = true
+            onDispose { view.keepScreenOn = previous }
+        }
+        Surface(shape = MaterialTheme.shapes.medium) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(progress.stage, style = MaterialTheme.typography.titleMedium)
+                if (progress.fraction == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+                else LinearProgressIndicator({ progress.fraction },Modifier.fillMaxWidth())
+                if (progress.detail.isNotEmpty()) Text(progress.detail, fontSize = 13.sp)
+                Text("Keep the app open until verification finishes.", color = SoulMuted, fontSize = 12.sp)
+                TextButton(cancel,Modifier.align(Alignment.End)) { Text("Cancel") }
+            }
+        }
+    }
+}
+@Composable internal fun ArchiveResultDialog(notice: ArchiveNotice, close: () -> Unit) {
+    AlertDialog(onDismissRequest = close, title = { Text(notice.title) }, text = {
+        LazyColumn(Modifier.heightIn(max = 380.dp)) {
+            item { Text(notice.message) }
+            if (notice.skipped.isNotEmpty()) {
+                item { Text("Skipped (${notice.skipped.size})", Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.titleSmall) }
+                items(notice.skipped) { Text(it, fontSize = 13.sp) }
+            }
+        }
+    }, confirmButton = { TextButton(close) { Text("OK") } })
+}

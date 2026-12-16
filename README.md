@@ -1,8 +1,15 @@
-# Soul Bookshelf 1.14 - Android
+# Soul Bookshelf 1.15 - Android
 
-[Download the Android APK](https://github.com/sul404/Soul-Bookshelf/releases/download/v1.14/Soul-Bookshelf-1.14.apk) · [Latest release](https://github.com/sul404/Soul-Bookshelf/releases/latest)
+[Download the Android APK](https://github.com/sul404/Soul-Bookshelf/releases/download/v1.15/Soul-Bookshelf-1.15.apk) · [Latest release](https://github.com/sul404/Soul-Bookshelf/releases/latest)
 
 Compact native Kotlin/Compose PDF reader for Android 7+ (API 24). Application ID: com.soul.pdf.
+
+## Version 1.15
+
+- Choose a folder or use Save as to name the archive. Keep the app open until the result appears. The screen stays awake and you can cancel.
+- Books stream directly into an encrypted file. This avoids a full temporary backup and uses faster compression for large files. Repeated references to the same source share an archive entry.
+- The app checks the saved bytes before reporting success. A partial backup lists any unavailable books. If all sources fail, the backup fails.
+- This version reads earlier archives. Update the receiving device to 1.15 or later before restoring a new archive.
 
 ## Version 1.14
 
@@ -82,7 +89,7 @@ Official release builds use R8 and resource shrinking. The signed output is `app
 
 ### Publishing updates
 
-Keep the application ID `com.soul.pdf` and use the same signing certificate. Increase the version code above the highest published value (14 for v1.13). Set a new version name and publish a new tag. Verify the built APK using `apksigner verify --verbose --print-certs` before uploading it to GitHub Releases. The expected certificate SHA-256 is `4965766e63876e92618faa820026b615037b7e37d878b010b6777a24f8cac19a`. Never commit signing keys or passwords.
+Keep the application ID `com.soul.pdf` and use the same signing certificate. Increase the version code above the highest published value (16 for v1.15). Set a new version name and publish a new tag. Verify the built APK using `apksigner verify --verbose --print-certs` before uploading it to GitHub Releases. The expected certificate SHA-256 is `4965766e63876e92618faa820026b615037b7e37d878b010b6777a24f8cac19a`. Never commit signing keys or passwords.
 
 ## Storage
 

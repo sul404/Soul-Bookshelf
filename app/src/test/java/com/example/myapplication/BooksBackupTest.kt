@@ -70,4 +70,103 @@ class BooksBackupTest {
         assertEquals(setOf(2),reset.books.first().bookmarks)
         assertNull(shelf.resetReading(setOf(a.uri,b.uri)).lastBook)
     }
+
+    @Test fun folderBackupVerifiesBytesAndSkipsMissingBooks() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val destination = File(ctx.cacheDir, "archive.soulbooks")
+        val provider = BackupTestProvider(destination)
+        provider.attachInfo(ctx, android.content.pm.ProviderInfo().apply { authority = "books.test" })
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal("books.test", provider)
+        val tree = android.provider.DocumentsContract.buildTreeDocumentUri("books.test","root")
+        val bytes = kotlin.random.Random(8).nextBytes(900000)
+        val source = File(ctx.cacheDir,"large.pdf").apply { writeBytes(bytes) }
+        val book = Book(source.toURI().toASCIIString(),source.name)
+        val missing = Book(File(ctx.cacheDir,"missing.pdf").toURI().toASCIIString(),"missing.pdf")
+        val group = Shelf(name="Group", books=listOf(missing,book), grouped=true, lastBook=missing.uri)
+        val states = mutableListOf<BackupProgress>()
+        val backup = BooksBackup(ctx, progress = { states.add(it) })
+        val report = backup.writeToFolder(tree,listOf(group),FileOrder.NAME,"password")
+        assertEquals(1, report.saved)
+        assertEquals(listOf("missing.pdf"), report.skipped)
+        assertEquals(destination.name,report.name)
+        assertEquals("Books", report.location)
+        assertEquals("Verifying backup",states.last().stage)
+        assertTrue(destination.length() > 3*262144)
+        val result = destination.inputStream().use { backup.restore(emptyList(),it,"password") }.first.single()
+        assertTrue(result.grouped)
+        assertNull(result.lastBook)
+        assertArrayEquals(bytes,File(java.net.URI(result.books.single().uri)).readBytes())
+
+        check(destination.delete()) // The fake provider uses one slot per scenario.
+        var writing = false
+        val cancellable = BooksBackup(ctx, progress = { writing = it.stage.startsWith("Backing up") },
+            active = { if (writing) throw java.util.concurrent.CancellationException() })
+        val cancelled = runCatching { cancellable.writeToFolder(tree,listOf(group),FileOrder.NAME,"password") }
+        assertTrue(cancelled.exceptionOrNull() is java.util.concurrent.CancellationException)
+        assertFalse(destination.exists())
+        assertTrue(source.exists())
+
+        provider.truncate = true
+        val failed = runCatching { backup.writeToFolder(tree,listOf(group),FileOrder.NAME,"password") }
+        assertTrue(failed.exceptionOrNull() is EOFException)
+        assertFalse(destination.exists())
+        val unavailable = runCatching {
+            backup.writeToFolder(tree,listOf(group.copy(books=listOf(missing))),FileOrder.NAME,"password")
+        }
+        assertEquals(listOf("missing.pdf"), (unavailable.exceptionOrNull() as NoBooksAvailable).missing)
+        assertFalse(destination.exists())
+    }
+
+    @Test fun acceptsLegacyHashNamedEntries() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val book = Book("content://old/book","Book.pdf",pages=7,page=3)
+        val archive = ByteArrayOutputStream()
+        val content = "original".toByteArray()
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(content).joinToString("") { "%02x".format(it) }
+        val info = org.json.JSONObject().put("order","NAME")
+            .put("assets",org.json.JSONObject().put(book.uri,org.json.JSONObject().put("pdf",hash)))
+            .put("shelves", LibraryStore(ctx).encode(listOf(Shelf(name="Old",books=listOf(book)))))
+        ArchiveCipher.write(archive,"password",{}) { out ->
+            java.util.zip.ZipOutputStream(out).use {
+                it.putNextEntry(java.util.zip.ZipEntry(hash))
+                it.write(content)
+                it.putNextEntry(java.util.zip.ZipEntry("library"))
+                it.write(info.toString().toByteArray())
+            }
+        }
+        val result = BooksBackup(ctx).restore(emptyList(),archive.toByteArray().inputStream(),"password")
+        val restored = result.first.single().books.single()
+        assertEquals(3,restored.page)
+        assertArrayEquals(content,File(java.net.URI(restored.uri)).readBytes())
+    }
+}
+
+private class BackupTestProvider(val file: File) : android.content.ContentProvider() {
+    var truncate = false
+    override fun onCreate() = true
+    override fun call(method: String, arg: String?, extras: android.os.Bundle?): android.os.Bundle {
+        val result = android.os.Bundle()
+        when (method) {
+            "android:createDocument" -> {
+                check(file.createNewFile())
+                result.putParcelable("uri",android.net.Uri.parse("content://books.test/tree/root/document/archive"))
+            }
+            "android:deleteDocument" -> check(file.delete())
+            else -> error(method)
+        }
+        return result
+    }
+    override fun openFile(uri: android.net.Uri, mode: String): android.os.ParcelFileDescriptor {
+        if (mode == "r" && truncate) RandomAccessFile(file,"rw").use { it.setLength(12) }
+        return android.os.ParcelFileDescriptor.open(file,android.os.ParcelFileDescriptor.parseMode(mode))
+    }
+    override fun query(uri: android.net.Uri, projection: Array<out String>?, selection: String?,
+                       selectionArgs: Array<out String>?, sortOrder: String?) =
+        android.database.MatrixCursor(arrayOf("_display_name")).apply {
+            addRow(arrayOf(if (uri.lastPathSegment=="root") "Books" else file.name))
+        }
+    override fun insert(uri: android.net.Uri, values: android.content.ContentValues?) = error("insert")
+    override fun update(uri: android.net.Uri, values: android.content.ContentValues?, selection: String?, selectionArgs: Array<out String>?) = error("update")
+    override fun delete(uri: android.net.Uri, selection: String?, selectionArgs: Array<out String>?) = error("delete")
+    override fun getType(uri: android.net.Uri) = "application/octet-stream"
 }
