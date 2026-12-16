@@ -21,4 +21,7 @@ local.properties
 *.keystore
 *.apk
 *.soulbooks
-
+*.p12
+*.pfx
+signing-password.txt
+key.properties

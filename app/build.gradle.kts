@@ -1,7 +1,15 @@
+import java.security.KeyStore
+import java.security.MessageDigest
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
 }
+
+// Keep the published identity independent of Android Studio's disposable debug key.
+val signingFolder = file(System.getProperty("user.home") + "/SoulBookshelf-Signing")
+val signingKey = signingFolder.resolve("bookshelf.p12")
+val signingPassword = signingFolder.resolve("signing-password.txt")
 
 android {
     namespace = "com.example.myapplication"
@@ -19,11 +27,23 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (signingKey.isFile && signingPassword.isFile) {
+            create("bookshelf") {
+                storeFile = signingKey
+                storeType = "PKCS12"
+                keyAlias = "bookshelf"
+                storePassword = signingPassword.readText().trim()
+                keyPassword = storePassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("bookshelf")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -68,3 +88,20 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
 }
+
+// Public clones can build unsigned APKs. A configured release key must match the published certificate.
+val checkBookshelfKey by tasks.registering {
+    doLast {
+        if (signingKey.exists() || signingPassword.exists()) {
+            val keys = KeyStore.getInstance("PKCS12")
+            signingKey.inputStream().use { keys.load(it, signingPassword.readText().trim().toCharArray()) }
+            val cert = keys.getCertificate("bookshelf") ?: error("Missing Bookshelf certificate")
+            val fingerprint = MessageDigest.getInstance("SHA-256")
+                .digest(cert.encoded).joinToString("") { "%02x".format(it) }
+            check(fingerprint == "4965766e63876e92618faa820026b615037b7e37d878b010b6777a24f8cac19a") {
+                "Wrong signing identity. Restore the original Bookshelf key."
+            }
+        }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(checkBookshelfKey) }

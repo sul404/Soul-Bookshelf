@@ -1,5 +1,7 @@
 # Soul Bookshelf 1.13 - Android
 
+[Download the Android APK](https://github.com/sul404/Soul-Bookshelf/releases/download/v1.13/Soul-Bookshelf-1.13.apk) · [Latest release](https://github.com/sul404/Soul-Bookshelf/releases/latest)
+
 Compact native Kotlin/Compose PDF reader for Android 7+ (API 24). Application ID: com.soul.pdf.
 
 ## Version 1.13
@@ -70,7 +72,11 @@ Use Android Studio, SDK 36 and JDK 17+:
 gradlew.bat :app:assembleRelease :app:testDebugUnitTest :app:lintRelease
 ```
 
-APK: app/build/outputs/apk/release/app-release.apk. Release builds use R8 and resource shrinking, are not debuggable, and retain the local signing key to update 1.1-1.4 installations.
+Official release builds use R8 and resource shrinking. The signed output is `app/build/outputs/apk/release/app-release.apk`. Public clones without the private signing files produce an unsigned release. Use `assembleDebug` for local development.
+
+### Publishing updates
+
+Keep the application ID `com.soul.pdf` and use the same signing certificate. Increase the version code above the highest published value (14 for v1.13). Set a new version name and publish a new tag. Verify the built APK using `apksigner verify --verbose --print-certs` before uploading it to GitHub Releases. The expected certificate SHA-256 is `4965766e63876e92618faa820026b615037b7e37d878b010b6777a24f8cac19a`. Never commit signing keys or passwords.
 
 ## Storage
 
