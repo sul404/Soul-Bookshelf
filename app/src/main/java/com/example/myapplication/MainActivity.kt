@@ -12,6 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -70,34 +71,64 @@ class MainActivity : ComponentActivity() {
     fun change(transform: (List<Shelf>) -> List<Shelf>) { shelves = store.update(transform) }
     fun updateSettings(value: ReaderSettings) { settings = value; store.saveSettings(value) }
     fun open(s: Shelf, b: Book) { if (s.resumeHidden || b.noteId != null) change { all -> all.map { if (it.id == s.id) it.copy(resumeHidden = false, lastBook = b.uri, lastRead = System.currentTimeMillis()) else it } }; activeShelf = s.id; activeBook = b.uri }
-    fun import(uris: List<Uri>, folder: Uri?, separate: Boolean = false, imageGroup: Boolean = false) {
+    var pendingImport by remember { mutableStateOf<ImportPlan?>(null) }
+    var importMode by rememberSaveable { mutableStateOf(ImportMode.SEPARATE) }
+    fun preview(uris: List<Uri>, folder: Uri?) {
         if (busy || (uris.isEmpty() && folder == null)) return
-        busy = true; addDialog = false
+        busy = true
         scope.launch {
             try {
-                val books = withContext(Dispatchers.IO) {
-                    val selected = if (folder != null) { store.retain(folder); store.folder(folder) { ensureActive() } }
-                    else uris.distinct().map { ensureActive(); store.retain(it); store.describe(it) }
-                    require(selected.isNotEmpty()) { "No supported books or images found" }
-                    if (imageGroup) {
-                        require(selected.all { it.format == BookFormat.IMAGE }) { "Choose image files only" }
-                        val sorted = LibraryRules.sort(selected, FileOrder.NUMBER)
-                        listOf(BookImport.images(context, sorted, LibraryRules.name(sorted.first().name)))
-                    } else selected.map { selectedBook ->
-                        ensureActive()
-                        store.read().flatMap { it.books }.find { it.sourceUri == selectedBook.uri && it.modified == selectedBook.modified }
-                            ?: BookImport.convert(context, selectedBook)
-                    }
+                val files = withContext(Dispatchers.IO) {
+                    val selected = if (folder != null) store.folder(folder) { ensureActive() }
+                        else uris.distinct().map { ensureActive(); store.describe(it) }
+                    LibraryRules.sort(selected.filter { it.format != BookFormat.UNKNOWN }, FileOrder.NUMBER)
                 }
-                // Merge into the latest persisted library after the picker/IO returns, never a captured list.
-                change { if (separate) LibraryRules.importBooks(it, books) else LibraryRules.importCollection(it, books, folder?.toString()) }
-                message("${books.size} books added / updated")
+                if (files.isEmpty()) message("No supported books or images found")
+                else pendingImport = ImportPlan(importMode, files, folder)
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                message(if (e is IllegalArgumentException) e.message ?: "No supported files found" else "Cannot access this folder. Choose its PDF files directly or select it again.")
+                message("Could not read this selection.")
             } finally { busy = false }
         }
     }
+    fun startImport(plan: ImportPlan) {
+        pendingImport = null
+        busy = true
+        scope.launch {
+            try {
+                val books = withContext(Dispatchers.IO) {
+                    val selected = plan.files
+                    if (plan.folder != null) store.retain(plan.folder)
+                    if (plan.mode == ImportMode.IMAGES) {
+                        require(selected.all { it.format == BookFormat.IMAGE }) { "Choose image files only" }
+                        listOf(BookImport.images(context, selected, LibraryRules.name(selected.first().name)))
+                    } else {
+                        val known = store.read().flatMap { it.books }.associateBy { it.sourceUri }
+                        selected.map { source ->
+                            ensureActive()
+                            if (plan.folder == null) store.retain(Uri.parse(source.uri))
+                            known[source.uri]?.takeIf { it.modified == source.modified } ?: BookImport.convert(context, source)
+                        }
+                    }
+                }
+                val before = shelves.size
+                change {
+                    when (plan.mode) {
+                        ImportMode.SEPARATE -> LibraryRules.importBooks(it, books)
+                        ImportMode.GROUP -> LibraryRules.importCollection(it, books, plan.folder?.toString())
+                        ImportMode.IMAGES -> it + Shelf(name = books.single().name, books = books)
+                    }
+                }
+                message(if (plan.mode == ImportMode.GROUP) "Collection saved" else "${shelves.size - before} books added")
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                message(if (e is IllegalArgumentException) e.message ?: "No supported files found" else "Cannot import these files. Check access and storage.")
+            } finally { busy = false }
+        }
+    }
+    var backupMenu by remember { mutableStateOf(false) }
+    var pickingBooks by remember { mutableStateOf(false) }
+    var pickedIds by remember { mutableStateOf(emptySet<String>()) }
     var selection by remember { mutableStateOf<List<Shelf>?>(null) }
     var restoring by remember { mutableStateOf(false) }
     var password by remember { mutableStateOf("") }
@@ -117,7 +148,7 @@ class MainActivity : ComponentActivity() {
                     if (selected == null) {
                         context.contentResolver.openInputStream(uri)!!.use { archive.restore(snapshot,it,pass) }
                     } else {
-                        context.contentResolver.openOutputStream(uri,"w")!!.buffered().use { archive.write(selected,settings.order,it,pass) }
+                        archive.writeToFolder(uri, selected, settings.order, pass)
                         null
                     }
                 }
@@ -128,19 +159,17 @@ class MainActivity : ComponentActivity() {
                         if (snapshot.isEmpty()) updateSettings(settings.copy(order=result.second))
                     }
                     message("$count books added. Existing books kept.")
-                } else message("Backup saved")
+                } else { pickingBooks = false; pickedIds = emptySet(); message("Backup saved in the selected folder") }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 message(if (selected == null) "Restore failed. Check password, archive and storage." else "Backup failed. Check files and storage.")
             } finally { busy = false }
         }
     }
-    val archiveOut = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream"), ::archiveResult)
+    val archiveOut = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), ::archiveResult)
     val archiveIn = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), ::archiveResult)
-    val folders = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) import(emptyList(), uri) }
-    val booksFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) import(emptyList(), uri, separate = true) }
-    val imageFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { import(it, null, imageGroup = true) }
-    val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { import(it, null) }
+    val folders = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) preview(emptyList(), uri) }
+    val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { preview(it, null) }
     var imageNoteId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingNoteImage by rememberSaveable { mutableStateOf<String?>(null) }
     var noteRevision by remember { mutableIntStateOf(0) }
@@ -194,6 +223,8 @@ class MainActivity : ComponentActivity() {
         Scaffold(containerColor = SoulBackground, contentWindowInsets = WindowInsets(0), snackbarHost = { SnackbarHost(snackbar) }) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
                 when {
+                    pickingBooks -> BackupPicker(shelves, pickedIds, { pickedIds = it },
+                        onBack = { pickingBooks = false; pickedIds = emptySet() }, onNext = { selection = it })
                     shelf != null && book?.noteId != null -> if (pendingNoteImage == null) key(book.uri, noteRevision) {
                         PersonalBookScreen(book, onBack = { activeBook = null }, onAddImage = { imageNoteId = book.noteId; noteImagePicker.launch(arrayOf("image/*")) })
                     }
@@ -230,13 +261,13 @@ class MainActivity : ComponentActivity() {
                     }, onBack = { activeShelf = null }, onOpen = { open(shelf, it) },
                         onOrder = { updateSettings(settings.copy(order = it)) },
                         onRename = { name -> change { all -> all.map { if (it.id == shelf.id) it.copy(name = name) else it } } },
-                        onRefresh = { shelf.folder?.let { import(emptyList(), Uri.parse(it)) } },
+                        onRefresh = { shelf.folder?.let { importMode = ImportMode.GROUP; preview(emptyList(), Uri.parse(it)) } },
                         onRemoveBooks = { selected -> change { all -> all.map { item -> if (item.id != shelf.id) item else {
                             val remaining = item.books.filterNot { it.uri in selected }
                             item.copy(books = remaining, lastBook = item.lastBook?.takeIf { uri -> remaining.any { it.uri == uri } })
                         } }.filter { it.books.isNotEmpty() } }; if (shelves.none { it.id == shelf.id }) activeShelf = null },
                         onRemove = { change { all -> all.filter { it.id != shelf.id } }; activeShelf = null })
-                    else -> LibraryScreen(shelves, busy, backup = { selection = it }, restore = { restoring = true }, onRemoveSelected = { ids -> change { all -> all.filterNot { it.id in ids } } }, columns = settings.collectionColumns, onColumns = { updateSettings(settings.copy(collectionColumns = it)) },
+                    else -> LibraryScreen(shelves, busy, backup = { selection = it }, onBackupMenu = { backupMenu = true }, onRemoveSelected = { ids -> change { all -> all.filterNot { it.id in ids } } }, columns = settings.collectionColumns, onColumns = { updateSettings(settings.copy(collectionColumns = it)) },
                         onHideResume = { hidden -> change { all -> all.map { if (it.id == hidden.id) it.copy(resumeHidden = true) else it } } }, onAdd = { addDialog = true }, onOpen = { activeShelf = it.id },
                         onResume = { s -> (s.books.find { it.uri == s.lastBook } ?: s.books.firstOrNull())?.let { open(s, it) } }, onSettings = { settingsDialog = true })
                 }
@@ -249,22 +280,33 @@ class MainActivity : ComponentActivity() {
         if (!choosing && (restoring || selection != null)) AlertDialog(onDismissRequest = { clearBackup() },
             title = { Text(if (restoring) "Restore backup" else "Back up ${selection?.sumOf { it.books.size }} books") },
             text = { Column {
-                Text(if (restoring) "Choose a .soulbooks archive. Existing books and progress will be kept." else "Keep this password. You need it to restore on another device.")
+                Text(if (restoring) "Choose a .soulbooks archive. Existing books and progress will be kept." else "Keep this password to restore your books. Saving starts when you confirm the destination folder.")
                 OutlinedTextField(password,{ password = it },singleLine=true,label={ Text("Password · 8+ characters") },
                     visualTransformation=androidx.compose.ui.text.input.PasswordVisualTransformation())
             } }, confirmButton = { TextButton(enabled=password.length>=8,onClick={
                 choosing = true
-                if (restoring) archiveIn.launch(arrayOf("*/*")) else archiveOut.launch("Bookshelf-${System.currentTimeMillis()}.soulbooks")
-            }) { Text(if (restoring) "Choose archive" else "Save backup") } },
+                if (restoring) archiveIn.launch(arrayOf("*/*")) else archiveOut.launch(null)
+            }) { Text(if (restoring) "Choose archive" else "Choose folder") } },
             dismissButton = { TextButton(onClick={ clearBackup() }) { Text("Cancel") } })
-        if (addDialog) AlertDialog(onDismissRequest = { addDialog = false }, title = { Text("Add collection") }, text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { addDialog = false; newBookName = ""; createBook = true }, Modifier.fillMaxWidth()) { IconLabel(SoulSymbol.TEXT, "Create personal book") }
-            OutlinedButton(onClick = { booksFolder.launch(null) }, Modifier.fillMaxWidth()) { IconLabel(SoulSymbol.FOLDER, "Add books folder") }
-            OutlinedButton(onClick = { imageFiles.launch(arrayOf("image/*")) }, Modifier.fillMaxWidth()) { IconLabel(SoulSymbol.IMAGE, "Add image group") }
-            Text("PDF · EPUB · TXT · HTML · FB2 · DOCX · CBZ. Text books use a simple reading layout; original files stay unchanged.", style = MaterialTheme.typography.bodySmall)
-            Button(onClick = { folders.launch(null) }, Modifier.fillMaxWidth()) { IconLabel(SoulSymbol.FOLDER, "Choose folder") }
-            OutlinedButton(onClick = { files.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth()) { IconLabel(SoulSymbol.FILE, "Choose book files") }
-        } }, confirmButton = {}, dismissButton = { TextButton(onClick = { addDialog = false }) { Text("Cancel") } })
+        if (backupMenu) AlertDialog(onDismissRequest = { backupMenu = false }, title = { Text("Backup & restore") },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { backupMenu = false; pickedIds = emptySet(); pickingBooks = true },
+                    modifier = Modifier.fillMaxWidth().testTag("start-backup"), enabled = shelves.isNotEmpty()) { IconLabel(SoulSymbol.SAVE, "Backup") }
+                OutlinedButton(onClick = { backupMenu = false; restoring = true }, modifier = Modifier.fillMaxWidth()) {
+                    IconLabel(SoulSymbol.REFRESH, "Restore")
+                }
+            } }, confirmButton = {}, dismissButton = { TextButton({ backupMenu = false }) { Text("Cancel") } })
+        if (addDialog) AddBooksDialog(
+            dismiss = { addDialog = false },
+            personal = { addDialog = false; newBookName = ""; createBook = true },
+            folder = { mode -> addDialog = false; importMode = mode; folders.launch(null) },
+            files = { mode ->
+                addDialog = false; importMode = mode
+                files.launch(arrayOf(if (mode == ImportMode.IMAGES) "image/*" else "*/*"))
+            })
+        pendingImport?.let { plan ->
+            ConfirmImport(plan, shelves, cancel = { pendingImport = null }, confirm = { startImport(plan) })
+        }
         if (createBook) AlertDialog(onDismissRequest = { createBook = false }, title = { Text("Create personal book") }, text = {
             OutlinedTextField(newBookName, { newBookName = it.take(120) }, singleLine = true, label = { Text("Book title") })
         }, confirmButton = { TextButton(enabled = newBookName.isNotBlank() && !busy, onClick = {

@@ -1,8 +1,14 @@
-# Soul Bookshelf 1.13 - Android
+# Soul Bookshelf 1.14 - Android
 
-[Download the Android APK](https://github.com/sul404/Soul-Bookshelf/releases/download/v1.13/Soul-Bookshelf-1.13.apk) · [Latest release](https://github.com/sul404/Soul-Bookshelf/releases/latest)
+[Download the Android APK](https://github.com/sul404/Soul-Bookshelf/releases/download/v1.14/Soul-Bookshelf-1.14.apk) · [Latest release](https://github.com/sul404/Soul-Bookshelf/releases/latest)
 
 Compact native Kotlin/Compose PDF reader for Android 7+ (API 24). Application ID: com.soul.pdf.
+
+## Version 1.14
+
+- Tap Backup in the library, then Backup to choose individual library cards in a list with covers and reading progress. Continue, enter a password and choose a destination folder. Android creates a new timestamped .soulbooks file there. For an existing archive, use Backup → Restore.
+- Choose Add separate books or Add one collection. Both support a folder or selected files. Review the file names and the resulting layout before importing.
+- A collection keeps its type even with one file. When a book is already available separately, a restored collection can link to that same file. Older archives without a type flag infer collections from multiple files.
 
 ## Version 1.13
 

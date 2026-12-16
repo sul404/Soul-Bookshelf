@@ -26,7 +26,8 @@ data class Book(val uri: String, val name: String, val size: Long = 0, val modif
     val completed: Boolean get() = pages > 0 && seen.size >= pages && endReached
 }
 data class Shelf(val id: String = UUID.randomUUID().toString(), val name: String, val books: List<Book>,
-    val folder: String? = null, val lastBook: String? = null, val lastRead: Long = 0, val resumeHidden: Boolean = false) {
+    val folder: String? = null, val lastBook: String? = null, val lastRead: Long = 0, val resumeHidden: Boolean = false,
+    val grouped: Boolean = folder != null || books.size > 1) {
     val progress: Float get() = if (books.isEmpty()) 0f else books.map { it.progress }.average().toFloat()
     val completed: Boolean get() = books.isNotEmpty() && books.all { it.completed }
 }
@@ -47,7 +48,7 @@ object LibraryRules {
         require(books.isNotEmpty()) { "No supported books or images found in this folder." }
         val unique = sort(books.distinctBy { it.uri }, FileOrder.NUMBER)
         val existing = folder?.let { path -> current.find { it.folder == path } }
-        if (existing == null) return current + Shelf(name = name(unique.first().name), books = unique, folder = folder)
+        if (existing == null) return current + Shelf(name = name(unique.first().name), books = unique, folder = folder, grouped = true)
         val merged = unique.map { new -> existing.books.find { it.sourceUri == new.sourceUri }?.copy(uri = new.uri, name = new.name, size = new.size, modified = new.modified, format = new.format) ?: new }
         return current.map { if (it.id == existing.id) it.copy(books = merged) else it }
     }
@@ -55,7 +56,7 @@ object LibraryRules {
         require(books.isNotEmpty()) { "No supported books found" }
         val result = current.toMutableList()
         for (book in sort(books.distinctBy { it.sourceUri }, FileOrder.NUMBER)) {
-            if (result.any { it.books.size == 1 && it.books.single().sourceUri == book.sourceUri }) continue
+            if (result.any { !it.grouped && it.books.singleOrNull()?.sourceUri == book.sourceUri }) continue
             result += Shelf(name = book.name.substringBeforeLast('.', book.name), books = listOf(book))
         }
         return result
@@ -91,7 +92,8 @@ class LibraryStore(private val context: Context) {
                         (0 until seen.length()).map { seen.getInt(it) }.toSet(), b.optBoolean("endReached"), (0 until marks.length()).map { marks.getInt(it) }.filter { it >= 0 }.toSet(), b.optString("noteId").takeIf { it.isNotBlank() },
                         BookFormat.entries.firstOrNull { it.name == b.optString("format") } ?: BookFormat.fromName(b.getString("name")),
                         (b.optJSONArray("images") ?: JSONArray()).let { list -> (0 until list.length()).map { list.getString(it) } }, b.optString("sourceUri", b.getString("uri")))
-                }, s.optString("folder").takeIf { it.isNotBlank() }, s.optString("lastBook").takeIf { it.isNotBlank() }, s.optLong("lastRead"), s.optBoolean("resumeHidden"))
+                }, s.optString("folder").takeIf { it.isNotBlank() }, s.optString("lastBook").takeIf { it.isNotBlank() }, s.optLong("lastRead"), s.optBoolean("resumeHidden"),
+                    books.length() > 1 || s.optBoolean("grouped", s.optString("folder").isNotBlank()))
             }
     }
     fun save(shelves: List<Shelf>) { prefs.edit().putString("shelves", encode(shelves)).apply() }
@@ -101,7 +103,7 @@ class LibraryStore(private val context: Context) {
             books.put(JSONObject().put("uri", b.uri).put("name", b.name).put("size", b.size).put("modified", b.modified)
                 .put("pages", b.pages).put("page", b.page).put("part", b.part).put("offset", b.offset.toDouble()).put("seen", JSONArray(b.seen.sorted())).put("endReached", b.endReached).put("bookmarks", JSONArray(b.bookmarks.sorted())).put("noteId", b.noteId ?: "").put("format", b.format.name).put("images", JSONArray(b.images)).put("sourceUri", b.sourceUri))
         }; array.put(JSONObject().put("id", s.id).put("name", s.name).put("books", books).put("folder", s.folder ?: "")
-            .put("lastBook", s.lastBook ?: "").put("lastRead", s.lastRead).put("resumeHidden", s.resumeHidden)) }
+            .put("lastBook", s.lastBook ?: "").put("lastRead", s.lastRead).put("resumeHidden", s.resumeHidden).put("grouped", s.grouped)) }
         return array.toString()
     }
     @Synchronized fun update(change: (List<Shelf>) -> List<Shelf>): List<Shelf> = change(read()).also(::save)

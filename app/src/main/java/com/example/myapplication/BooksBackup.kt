@@ -2,6 +2,7 @@ package com.example.myapplication
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import java.io.*
 import java.security.*
 import java.util.UUID
@@ -81,6 +82,19 @@ internal class BooksBackup(private val ctx: Context, private val active: () -> U
     private fun read(uri: String) = resolver.openInputStream(Uri.parse(uri)) ?: error("Missing file")
     private fun note(id: String) = File(ctx.filesDir,"personal-books/$id.json")
     private fun temp() = File.createTempFile("books-", ".tmp",ctx.cacheDir)
+    fun writeToFolder(tree: Uri, shelves: List<Shelf>, order: FileOrder, password: String) {
+        val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val name = "Bookshelf-${System.currentTimeMillis()}.soulbooks"
+        val uri = DocumentsContract.createDocument(resolver, parent, "application/octet-stream", name)
+            ?: error("Cannot create archive")
+        try {
+            val output = resolver.openOutputStream(uri, "w") ?: error("Cannot write archive")
+            output.buffered().use { write(shelves, order, it, password) }
+        } catch (e: Exception) {
+            runCatching { DocumentsContract.deleteDocument(resolver, uri) }
+            throw e
+        }
+    }
     fun write(shelves: List<Shelf>, order: FileOrder, output: OutputStream, password: String) {
         val file = temp()
         try {
@@ -118,7 +132,7 @@ internal class BooksBackup(private val ctx: Context, private val active: () -> U
                         assets.put(b.uri,info)
                         b
                     }
-                    shelf.copy(books=books,folder=null)
+                    shelf.copy(books=books,folder=null, lastBook=shelf.lastBook?.takeIf { u -> books.any { it.uri == u } })
                 }
                 zip.putNextEntry(ZipEntry("library"))
                 zip.write(JSONObject().put("order",order.name).put("assets",assets).put("shelves",store.encode(portable)).toString().toByteArray())
@@ -151,7 +165,16 @@ internal class BooksBackup(private val ctx: Context, private val active: () -> U
                         }
                     } catch (_: IOException) { null } catch (_: SecurityException) { null }
                 }
-                current.flatMap { it.books }.forEach { b -> identify(b)?.let { known[it]=b } }
+                val singles = mutableSetOf<String>()
+                val membership = mutableMapOf<String, MutableSet<String>>()
+                for (item in current) {
+                    val hashes = membership.getOrPut(item.id) { mutableSetOf() }
+                    for (book in item.books) identify(book)?.let { hash ->
+                        known[hash] = book
+                        hashes.add(hash)
+                        if (!item.grouped) singles.add(hash)
+                    }
+                }
                 val prior = known.keys.toSet()
                 val folder = File(ctx.filesDir,"imported-books").apply { mkdirs() }
                 fun extract(hash: String, target: File): String {
@@ -164,6 +187,8 @@ internal class BooksBackup(private val ctx: Context, private val active: () -> U
                 for (s in incoming) {
                     val position = result.indexOfFirst { it.id == s.id }
                     val old = result.getOrNull(position)
+                    if (old != null && (!old.grouped || old.grouped != s.grouped)) continue
+                    val members = membership.getOrPut(s.id) { mutableSetOf() }
                     val mapped = mutableMapOf<String,String>()
                     val additions = mutableListOf<Book>()
                     for (b in s.books) {
@@ -174,11 +199,17 @@ internal class BooksBackup(private val ctx: Context, private val active: () -> U
                         val existing = known[hash]
                         if (existing != null) {
                             mapped[b.uri] = existing.uri
-                            if (hash !in prior && additions.none { it.uri == existing.uri }) {
-                                additions.add(b.copy(uri=existing.uri,sourceUri=existing.sourceUri,format=existing.format))
-                            }
+                            // Reuse an existing file when restoring a missing membership in a collection.
+                            // The same book may legitimately appear both on its own and in a group.
+                            if (!members.add(hash) || (!s.grouped && hash in singles)) continue
+                            val linked = if (hash in prior) existing else
+                                b.copy(uri=existing.uri,sourceUri=existing.sourceUri,format=existing.format)
+                            additions.add(linked)
+                            if (!s.grouped) singles.add(hash)
                             continue
                         }
+                        members.add(hash)
+                        if (!s.grouped) singles.add(hash)
                         val restored = if (id != null) {
                             require(UUID.fromString(id).toString()==id)
                             if (note(id).exists()) {
@@ -204,7 +235,20 @@ internal class BooksBackup(private val ctx: Context, private val active: () -> U
                     }
                     if (additions.isEmpty()) continue
                     if (old == null) result.add(s.copy(folder=null,books=additions,lastBook=mapped[s.lastBook]?.takeIf { u -> additions.any { it.uri==u } }))
-                    else result[position] = old.copy(books=old.books+additions)
+                    else {
+                        val pending = additions.associateBy { it.uri }.toMutableMap()
+                        val merged = mutableListOf<Book>()
+                        val order = mapped.values.toList()
+                        val rank = order.withIndex().associate { it.value to it.index }
+                        var cursor = 0
+                        for (book in old.books) {
+                            val index = rank[book.uri] ?: cursor
+                            while (cursor < index) pending.remove(order[cursor++])?.let { merged.add(it) }
+                            merged.add(book)
+                        }
+                        merged.addAll(pending.values)
+                        result[position] = old.copy(books=merged)
+                    }
                 }
                 result to FileOrder.valueOf(data.getString("order"))
             }

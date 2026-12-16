@@ -39,7 +39,7 @@ import androidx.compose.ui.unit.sp
 }
 
 @OptIn(ExperimentalFoundationApi::class)
-@Composable fun LibraryScreen(shelves: List<Shelf>, busy: Boolean, onAdd: () -> Unit, onOpen: (Shelf) -> Unit, onResume: (Shelf) -> Unit, onSettings: () -> Unit, columns: Int = 2, onColumns: (Int) -> Unit = {}, onHideResume: (Shelf) -> Unit = {}, onRemoveSelected: (Set<String>) -> Unit = {}, backup: (List<Shelf>) -> Unit = {}, restore: () -> Unit = {}) {
+@Composable fun LibraryScreen(shelves: List<Shelf>, busy: Boolean, onAdd: () -> Unit, onOpen: (Shelf) -> Unit, onResume: (Shelf) -> Unit, onSettings: () -> Unit, columns: Int = 2, onColumns: (Int) -> Unit = {}, onHideResume: (Shelf) -> Unit = {}, onRemoveSelected: (Set<String>) -> Unit = {}, backup: (List<Shelf>) -> Unit = {}, onBackupMenu: () -> Unit = {}) {
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(emptySet<String>()) }
     var confirmSelected by remember { mutableStateOf(false) }
@@ -60,7 +60,7 @@ import androidx.compose.ui.unit.sp
                     singleLine = true, textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp), cursorBrush = SolidColor(SoulAccent), decorationBox = { inner ->
                         Row(verticalAlignment = Alignment.CenterVertically) { SoulIcon(SoulSymbol.SEARCH, modifier = Modifier.size(17.dp)); Spacer(Modifier.width(8.dp)); Box { if (query.isEmpty()) Text("Search library", color = SoulMuted, fontSize = 13.sp); inner() } }
                     })
-                SoulIconButton(SoulSymbol.REFRESH, "Restore backup", enabled = !busy, onClick = restore)
+                TextButton(onClick = onBackupMenu, enabled = !busy, contentPadding = PaddingValues(horizontal = 5.dp)) { Text("Backup", fontSize = 12.sp) }
                 SoulIconButton(SoulSymbol.SETTINGS, "Settings", onClick = onSettings)
             }
             Text("Continue reading", color = SoulMuted, fontSize = 11.sp, modifier = Modifier.padding(bottom = 4.dp))
@@ -99,7 +99,7 @@ import androidx.compose.ui.unit.sp
                     Box(Modifier.fillMaxWidth().aspectRatio(.7071f).clip(RoundedCornerShape(12.dp)).background(panelGradient()).combinedClickable(onClick = { if (selecting) toggle(s.id) else onOpen(s) }, onLongClick = { selecting = true; toggle(s.id) }).testTag("collection-${s.id}")) {
                         s.books.firstOrNull()?.let { PdfThumbnail(it, Modifier.fillMaxSize(), collectionCover = true) }
                         Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, MaterialTheme.colorScheme.surface.copy(alpha = .95f), MaterialTheme.colorScheme.surface))).padding(start = 6.dp, end = 6.dp, top = 16.dp, bottom = 6.dp)) {
-                            Text("${s.books.size} books · ${(s.progress * 100).toInt()}%", color = SoulMuted, fontSize = 10.sp)
+                            Text((if (s.grouped) "${s.books.size} files" else "Book") + " · ${(s.progress * 100).toInt()}%", color = SoulMuted, fontSize = 10.sp)
                             LinearProgressIndicator(progress = { s.progress }, Modifier.fillMaxWidth().padding(top = 4.dp).height(2.dp))
                         }
                         if (selecting) Checkbox(s.id in selected, { toggle(s.id) }, Modifier.align(Alignment.TopStart).background(MaterialTheme.colorScheme.surface.copy(alpha=.9f)))
